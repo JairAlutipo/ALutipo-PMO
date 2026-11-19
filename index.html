@@ -539,7 +539,7 @@ table { min-width: 560px; }
    para verificar a simple vista, mirando la esquina superior de la
    app, que el navegador está usando el archivo recién subido y no uno
    viejo guardado en caché. Se muestra en la barra superior. */
-const APP_VERSION = "3.46.0";
+const APP_VERSION = "3.47.0";
 const firebaseConfig = {
   apiKey: "AIzaSyCwK85DFAWcrJWqp4SDU0Z73AQC9NGfWMQ",
   authDomain: "alutipo-pmo.firebaseapp.com",
@@ -549,6 +549,24 @@ const firebaseConfig = {
   messagingSenderId: "52459583291",
   appId: "1:52459583291:web:c7245a022daeeb3569291e"
 };
+/* Entorno de prueba (Fase 1.5): abrir el PMO con ?env=prueba apunta a una
+   base de datos SEPARADA para ensayar restauraciones sin tocar la real.
+   La URL de esa base se pide una sola vez (o va en ?env=prueba&db=URL) y
+   queda guardada en este navegador. Si no se indica, se vuelve a la real. */
+const ENV_PRUEBA = (function(){
+  try {
+    const q = new URLSearchParams(location.search);
+    if (q.get('env') !== 'prueba') return false;
+    let url = q.get('db') || localStorage.getItem('pmoDbPrueba') || '';
+    if (!url) url = (prompt('Entorno de PRUEBA: pega la URL de la base de datos de prueba (ej. https://alutipo-pmo-prueba-default-rtdb.firebaseio.com). Cancela para volver a la base real.')||'').trim();
+    if (!/^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(firebaseio\.com|firebasedatabase\.app)\/?$/i.test(url)) { location.replace(location.pathname); return false; }
+    if (url === "https://alutipo-pmo-default-rtdb.firebaseio.com" || url === "https://alutipo-pmo-default-rtdb.firebaseio.com/") { alert('Esa es la base REAL, no la de prueba.'); location.replace(location.pathname); return false; }
+    localStorage.setItem('pmoDbPrueba', url.replace(/\/$/,''));
+    firebaseConfig.databaseURL = url.replace(/\/$/,'');
+    return true;
+  } catch(e) { return false; }
+})();
+if (ENV_PRUEBA) { const b = document.createElement('div'); b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#b45309;color:#fff;text-align:center;font:700 12px sans-serif;padding:3px'; b.textContent = '🧪 ENTORNO DE PRUEBA — base de datos separada · los cambios NO afectan la real'; document.body.appendChild(b); document.title = '[PRUEBA] ' + document.title; }
 firebase.initializeApp(firebaseConfig);
 const database = firebase.database();
 const auth = firebase.auth();
@@ -1220,7 +1238,8 @@ let modalAbierto = false;
 let _guardando = false;
 let _guardarPendiente = false;
 
-function aplicarEstadoRemoto(data) {
+function aplicarEstadoRemoto(data) { _aplicarEstadoRemotoBase(data); fusionarCostos(); }
+function _aplicarEstadoRemotoBase(data) {
   DB.historial = data.historial || [];
   DB.proveedores = data.proveedores && data.proveedores.length ? data.proveedores : (DB.proveedores.length ? DB.proveedores : cloneProveedoresSeed());
   DB.personal = data.personal && data.personal.length ? data.personal : (DB.personal.length ? DB.personal : clonePersonalSeed());
@@ -1260,9 +1279,153 @@ function aplicarEstadoRemoto(data) {
   DB.proyectos = (data.proyectos || []).map(migrarProyecto);
 }
 
+
+/* =====================================================================
+   FASE 1.3 · COSTOS EN SU PROPIO NODO (/costos)
+   Los montos de cada proyecto (presupuesto, montos del kick-off, OC,
+   cotizaciones y compras directas) se guardan en /costos/proyectos/{id},
+   con reglas que solo dejan LEER a Jefe de Proyecto, Administración y
+   Gerencia. Se hace en el borde de guardado/lectura: en memoria el
+   proyecto sigue igual, así no cambia ninguna pantalla.
+   Modo "copia" (por defecto): /state sigue con todo y /costos es una copia.
+   Modo "separado": /state se guarda SIN montos. Se activa desde Respaldos,
+   solo después de una verificación de ida y vuelta y de un respaldo reciente.
+   ===================================================================== */
+const costosRef = database.ref('costos');
+let COSTOS_MODO = "copia";
+let _costosCache = null;       // { pid: {...} } lo último leído de /costos
+let _costosListo = false;      // se pudo leer /costos con este usuario
+let _costosHash = {};
+const ROLES_COSTOS_LEER = ["Jefe de Proyecto","Asistente Administrativo","Gerencia","Jefe de Servicios Eléctricos"];
+const ROLES_COSTOS_ESCRIBIR = ["Jefe de Proyecto","Asistente Administrativo","Jefe de Servicios Eléctricos"];
+function puedeLeerCostosNodo() { return esAdministrador() || ROLES_COSTOS_LEER.includes(DB.role); }
+function puedeEscribirCostosNodo() { return esAdministrador() || ROLES_COSTOS_ESCRIBIR.includes(DB.role); }
+function _ck(id, i) { const k = String(id == null || id === "" ? "i" + i : id).replace(/[.#$\/\[\]]/g, "_"); return k || ("i" + i); }
+function _canon(x) {
+  if (Array.isArray(x)) return "[" + x.map(_canon).join(",") + "]";
+  if (x && typeof x === "object") return "{" + Object.keys(x).sort().filter(k => x[k] !== undefined).map(k => JSON.stringify(k) + ":" + _canon(x[k])).join(",") + "}";
+  return JSON.stringify(x === undefined ? null : x);
+}
+const _CST_ITEM = ["costoNeto","montoNeto","descuentoPct"];
+function _extraerItems(arr) {
+  const o = {}; (arr || []).forEach((it, i) => { if (!it) return; const r = {}; _CST_ITEM.forEach(k => { if (it[k] !== undefined) r[k] = it[k]; }); o[_ck(it.id, i)] = r; });
+  return o;
+}
+function extraerCostosProyecto(p) {
+  const o = {};
+  if (p.presupuestoTotal !== undefined) o.presupuestoTotal = p.presupuestoTotal;
+  if (p.montos) o.montos = p.montos;
+  o.compras = {}; (p.compras || []).forEach((c, i) => { if (c && c.monto !== undefined) o.compras[_ck(c.id, i)] = c.monto; });
+  o.cotizaciones = {}; (p.cotizaciones || []).forEach((c, i) => { if (!c) return;
+    const r = { items: _extraerItems(c.items) }; if (c.descuentoGlobalPct !== undefined) r.descuentoGlobalPct = c.descuentoGlobalPct; o.cotizaciones[_ck(c.id, i)] = r; });
+  o.comprasDirectas = {}; (p.comprasDirectas || []).forEach((c, i) => { if (!c) return;
+    const r = { items: _extraerItems(c.items) }; ["montoEstimado","montoReal"].forEach(k => { if (c[k] !== undefined) r[k] = c[k]; }); o.comprasDirectas[_ck(c.id, i)] = r; });
+  return JSON.parse(JSON.stringify(o));
+}
+function quitarCostosProyecto(p) {
+  const q = JSON.parse(JSON.stringify(p));
+  delete q.presupuestoTotal; delete q.montos;
+  (q.compras || []).forEach(c => { if (c) delete c.monto; });
+  const itemsOut = c => (c.items || []).forEach(it => { if (it) _CST_ITEM.forEach(k => delete it[k]); });
+  (q.cotizaciones || []).forEach(c => { if (!c) return; delete c.descuentoGlobalPct; itemsOut(c); });
+  (q.comprasDirectas || []).forEach(c => { if (!c) return; delete c.montoEstimado; delete c.montoReal; itemsOut(c); });
+  return q;
+}
+function aplicarCostosProyecto(p, c) {
+  const leido = !!c; c = c || {};
+  if (leido && c.presupuestoTotal !== undefined) p.presupuestoTotal = c.presupuestoTotal; else if (p.presupuestoTotal === undefined) p.presupuestoTotal = 0;
+  if (c.montos) p.montos = c.montos;
+  (p.compras || []).forEach((x, i) => { if (!x) return; const v = (c.compras || {})[_ck(x.id, i)]; if (v !== undefined) x.monto = v; else if (!leido && x.monto === undefined) x.monto = 0; });
+  const items = (arr, cc) => (arr || []).forEach((it, i) => { if (!it) return; const r = ((cc || {})[_ck(it.id, i)]) || {}; _CST_ITEM.forEach(k => { if (r[k] !== undefined) it[k] = r[k]; else if (!leido && it[k] === undefined && k !== "descuentoPct") it[k] = 0; }); });
+  (p.cotizaciones || []).forEach((x, i) => { if (!x) return; const r = (c.cotizaciones || {})[_ck(x.id, i)] || {};
+    if (r.descuentoGlobalPct !== undefined) x.descuentoGlobalPct = r.descuentoGlobalPct; items(x.items, r.items); });
+  (p.comprasDirectas || []).forEach((x, i) => { if (!x) return; const r = (c.comprasDirectas || {})[_ck(x.id, i)] || {};
+    ["montoEstimado","montoReal"].forEach(k => { if (r[k] !== undefined) x[k] = r[k]; else if (!leido && x[k] === undefined) x[k] = 0; }); items(x.items, r.items); });
+}
+function fusionarCostos() {
+  if (COSTOS_MODO !== "separado") return;
+  (DB.proyectos || []).forEach(p => aplicarCostosProyecto(p, puedeLeerCostosNodo() && _costosCache ? (_costosCache[_ck(p.id)] || null) : null));
+}
+async function cargarCostosInicial() {
+  try { const m = await database.ref('meta/costosModo').once('value'); COSTOS_MODO = m.val() === "separado" ? "separado" : "copia"; } catch (e) { COSTOS_MODO = "copia"; }
+  if (!puedeLeerCostosNodo()) { _costosListo = false; return; }
+  try {
+    const snap = await costosRef.child('proyectos').once('value');
+    _costosCache = snap.val() || {}; _costosListo = true;
+    costosRef.child('proyectos').on('value', function(sn) {
+      const nuevo = sn.val() || {};
+      if (_canon(nuevo) === _canon(_costosCache)) return;
+      _costosCache = nuevo;
+      if (COSTOS_MODO === "separado") { fusionarCostos(); if (!modalAbierto) renderAll(); }
+    });
+  } catch (e) { _costosListo = false; _costosCache = null; }
+}
+async function guardarCostos() {
+  if (!puedeEscribirCostosNodo()) return;
+  if (COSTOS_MODO === "separado" && !_costosListo) return;   // nunca escribir a ciegas
+  try {
+    const ids = [];
+    for (const p of (DB.proyectos || [])) {
+      const k = _ck(p.id); ids.push(k);
+      const obj = extraerCostosProyecto(p), h = _canon(obj);
+      if (_costosHash[k] !== h) { await costosRef.child('proyectos/' + k).set(obj); _costosHash[k] = h; }
+    }
+    if (_costosListo) for (const k of Object.keys(_costosCache || {})) if (!ids.includes(k)) { await costosRef.child('proyectos/' + k).remove(); delete _costosHash[k]; auditar("Costos de proyecto eliminados", "costos/proyectos/" + k, k); }
+  } catch (e) { _costosHash = {}; console.warn("Costos no guardados:", e.message); }
+}
+async function verificarCostos() {
+  const r = { ok: true, lineas: [] };
+  try {
+    const snap = await costosRef.child('proyectos').once('value'); const nodo = snap.val() || {};
+    for (const p of DB.proyectos) {
+      const k = _ck(p.id), ext = extraerCostosProyecto(p);
+      const base = quitarCostosProyecto(p); aplicarCostosProyecto(base, ext);
+      const ida = _canon(base) === _canon(p);
+      const copia = COSTOS_MODO === "separado" ? true : (_canon(nodo[k] || null) === _canon(ext));
+      if (!ida || !copia) { r.ok = false; r.lineas.push(p.codigo + ": " + (!ida ? "la ida y vuelta no calza" : "la copia en /costos está distinta")); }
+    }
+    r.lineas.unshift(DB.proyectos.length + " proyectos revisados");
+  } catch (e) { r.ok = false; r.lineas.push("No se pudo leer /costos: " + e.message); }
+  return r;
+}
+async function costosAccion(accion) {
+  if (!(esAdministrador() || DB.role === "Jefe de Proyecto")) { toast("Solo el Jefe de Proyecto puede cambiar esto.", "danger"); return; }
+  if (accion === "copiar") { _costosHash = {}; await guardarCostos(); toast("Costos copiados a /costos.", "ok"); renderAll(); return; }
+  if (accion === "verificar") { const r = await verificarCostos(); alert((r.ok ? "✔ TODO CALZA\n\n" : "✘ HAY DIFERENCIAS\n\n") + r.lineas.join("\n")); return; }
+  if (accion === "separar") {
+    if (COSTOS_MODO === "separado") return;
+    let ult = null; try { ult = JSON.parse(localStorage.getItem('pmoUltimoRespaldoManual') || "null"); } catch (e) {}
+    if (!ult || (Date.now() - new Date(ult.fecha)) > 86400000) { alert("Antes de separar hay que hacer «Respaldar ahora» (respaldo de las últimas 24 horas)."); return; }
+    _costosHash = {}; await guardarCostos();
+    const r = await verificarCostos();
+    if (!r.ok) { alert("No se separa: la verificación falló.\n\n" + r.lineas.join("\n")); return; }
+    if (!confirm("La verificación calzó en todos los proyectos. ¿Pasar a modo SEPARADO? Desde ahora /state se guarda sin montos.")) return;
+    await database.ref('meta/costosModo').set("separado"); COSTOS_MODO = "separado"; _costosListo = true;
+    auditar("Costos separados", "meta/costosModo", "modo separado activado");
+    await guardarEstado("Costos separados"); renderAll(); return;
+  }
+  if (accion === "volver") {
+    if (!confirm("¿Volver a modo copia? /state vuelve a guardar los montos.")) return;
+    await database.ref('meta/costosModo').set("copia"); COSTOS_MODO = "copia";
+    auditar("Costos: vuelta a modo copia", "meta/costosModo", "");
+    await guardarEstado("Costos en modo copia"); renderAll();
+  }
+}
+function htmlPanelCostos() {
+  if (!(esAdministrador() || DB.role === "Jefe de Proyecto")) return "";
+  const sep = COSTOS_MODO === "separado";
+  return `<div class="card" style="margin-bottom:14px;"><b>🔒 Costos en nodo propio</b>
+    <div class="hint" style="margin:6px 0">Modo actual: <b>${sep ? "SEPARADO (los montos ya no están en el bloque general)" : "COPIA (los montos siguen en el bloque general y además se copian a /costos)"}</b></div>
+    <div class="flex-gap">
+      <button class="btn btn-sm" onclick="costosAccion('copiar')">Copiar costos ahora</button>
+      <button class="btn btn-sm" onclick="costosAccion('verificar')">Verificar ida y vuelta</button>
+      ${sep ? '<button class="btn btn-sm btn-danger" onclick="costosAccion(\'volver\')">Volver a modo copia</button>' : '<button class="btn btn-sm btn-primary" onclick="costosAccion(\'separar\')">Pasar a modo separado</button>'}
+    </div></div>`;
+}
+
 function construirPayloadEstado() {
   return {
-    proyectos: DB.proyectos,
+    proyectos: COSTOS_MODO === "separado" ? DB.proyectos.map(quitarCostosProyecto) : DB.proyectos,
     historial: DB.historial,
     proveedores: DB.proveedores,
     personal: DB.personal,
@@ -1414,6 +1577,7 @@ async function guardarEstado(nota) {
     // update() en vez de set(): solo toca las claves que esta versión conoce,
     // así nunca borra datos que haya agregado una versión más nueva.
     await stateRef.update(payload);
+    guardarCostos();
     if ((DB.acuerdos||[]).length) acuerdosEspejoRef.set(DB.acuerdos).catch(function(){});
     espejarV2(payload, false);
     DB.updatedAt = payload.updatedAt;
@@ -1450,6 +1614,7 @@ async function cargarEstadoInicial() {
   actualizarIndicadorSync();
 
   try {
+    await cargarCostosInicial();
     const snapshot = await stateRef.once('value');
     const data = snapshot.val();
     if (data) {
@@ -1569,6 +1734,34 @@ function cargarUsuariosAutorizados() {
   });
 }
 
+/* ---- Fase 1.2 · /roles/{uid}: rol de cada persona, leído por las reglas ---- */
+function sincronizarRolUid(user, autorizado) {
+  try {
+    if (!user || !user.uid || !autorizado) return;
+    database.ref('roles/' + user.uid).set({ rol: autorizado.rol, email: (user.email||"").toLowerCase(), nombre: autorizado.nombre || "" })
+      .catch(function(){ /* reglas aún sin /roles: no bloquea el ingreso */ });
+  } catch(e) {}
+}
+async function quitarRolPorEmail(email) {
+  try {
+    email = (email||"").toLowerCase();
+    const snap = await database.ref('roles').orderByChild('email').equalTo(email).once('value');
+    const v = snap.val() || {};
+    for (const uid of Object.keys(v)) await database.ref('roles/' + uid).remove();
+  } catch(e) {}
+}
+/* ---- Fase 1.4 · /auditoria: solo se agrega, nunca se edita ni se borra ---- */
+function auditar(accion, ruta, detalle) {
+  try {
+    const u = (typeof usuarioAuth !== "undefined" && usuarioAuth) ? usuarioAuth : null;
+    if (!u) return;
+    database.ref('auditoria').push({
+      uid: u.uid, nombre: (DB.usuario||"") + (DB.role ? " · " + DB.role : ""),
+      accion: String(accion||"").slice(0,80), ruta: String(ruta||"").slice(0,200),
+      detalle: String(detalle||"").slice(0,300), fecha: new Date().toISOString()
+    }).catch(function(){});
+  } catch(e) {}
+}
 function esAdminUsuarios() {
   return esAdministrador() || DB.role === "Jefe de Proyecto" || DB.role === "Gerencia";
 }
@@ -1580,7 +1773,9 @@ async function agregarUsuarioAutorizado(email, nombre, rol) {
   if (!nombre || !nombre.trim()) { toast("Indica el nombre completo.", "danger"); return false; }
   const key = sanitizarEmailKey(email);
   try {
+    const rolAnterior = (DB.usuariosAutorizados[key]||{}).rol;
     await usuariosAutorizadosRef.child(key).set({ email, nombre: nombre.trim(), rol });
+    auditar(rolAnterior ? "Cambio de rol" : "Alta de usuario", "usuariosAutorizados/" + key, nombre.trim() + ": " + (rolAnterior ? rolAnterior + " → " : "") + rol);
     toast(`${nombre} quedó autorizado con rol ${rol}. Ya puede crear su contraseña con ese correo.`, "ok");
     return true;
   } catch(e) {
@@ -1592,6 +1787,8 @@ async function eliminarUsuarioAutorizado(email) {
   if (!esAdminUsuarios()) { toast(`Tu rol (${DB.role}) no puede gestionar usuarios.`, "danger"); return; }
   try {
     await usuariosAutorizadosRef.child(sanitizarEmailKey(email)).remove();
+    auditar("Baja de usuario", "usuariosAutorizados/" + sanitizarEmailKey(email), email);
+    quitarRolPorEmail(email);
     toast("Usuario removido de la lista autorizada. Su cuenta de acceso no se borra sola — para eso, contacta al soporte de Firebase.", "ok");
   } catch(e) {
     toast("No se pudo eliminar: "+e.message, "danger");
@@ -1725,6 +1922,12 @@ async function cerrarSesion() {
 // ================================================================
 function registrarHistorial(entry) {
   DB.historial.unshift(Object.assign({fecha: new Date().toISOString().slice(0,16).replace('T',' '), origen:"Usuario"}, entry));
+  /* Fase 1.4: lo delicado también va al registro de auditoría (solo-agregar) */
+  try {
+    const txt = ((entry.accion||"") + " " + (entry.detalle||"")).toLowerCase();
+    if (entry.accion === "Eliminar" || /costo|monto|presupuesto|cierre|cerrad|import.*bodega|bodega.*import|\brol\b|restaur/.test(txt))
+      auditar(entry.accion || "Cambio", entry.proyecto || "—", entry.detalle || "");
+  } catch(e) {}
 }
 
 function toast(msg, kind) {
@@ -10093,23 +10296,81 @@ async function verificarYCrearRespaldoSemanal() {
 let _respaldosCache = [];
 /* Descarga TODOS los datos de la nube en un solo archivo .json — para
    guardarlo en el computador. Lee cada nodo por separado. */
-async function descargarRespaldoCompleto() {
-  if (!esAdministrador() && !puedeGestionarCompras()) { toast("Tu rol no puede descargar el respaldo completo.", "danger"); return; }
-  toast("Preparando respaldo completo…", "ok");
-  const nodos = ["state","protocolos","movimientosBodega","informesAdministracion","contadores","acuerdosEspejo","mensajes","bitacoraPunch","cuadroCarga","bibliotecaTecnica","usuariosAutorizados"];
+function _stampRespaldo() {
+  const d = new Date(), p = n => String(n).padStart(2,"0");
+  return d.getFullYear() + "-" + p(d.getMonth()+1) + "-" + p(d.getDate()) + "_" + p(d.getHours()) + p(d.getMinutes());
+}
+function _contarRespaldo(nodos) {
+  const st = (nodos && nodos.state) || {};
+  const proys = Array.isArray(st.proyectos) ? st.proyectos : Object.values(st.proyectos||{});
+  let punch = 0, fotos = 0;
+  proys.forEach(function(p){ if(!p) return;
+    const pl = Array.isArray(p.punch) ? p.punch : Object.values(p.punch||{}); punch += pl.length;
+    const m = JSON.stringify(p).match(/"(?:foto|fotos|imagen|url)[A-Za-z]*":"(?:https?:|data:image)/g); fotos += m ? m.length : 0; });
+  return { proyectos: proys.filter(Boolean).length, punchList: punch, fotos: fotos };
+}
+async function generarRespaldo(manual) {
+  const nodos = ["state","protocolos","movimientosBodega","informesAdministracion","contadores","acuerdosEspejo","mensajes","bitacoraPunch","cuadroCarga","bibliotecaTecnica","usuariosAutorizados","roles","costos"];
   const salida = { app: "ALUTIPO PMO", version: APP_VERSION, generado: new Date().toISOString(), por: DB.usuario||"", nodos: {}, omitidos: {} };
   for (const n of nodos) {
     try { const snap = await database.ref(n).once('value'); salida.nodos[n] = snap.val(); }
     catch (e) { salida.omitidos[n] = e.message; }
   }
+  salida.recuento = _contarRespaldo(salida.nodos);
   const blob = new Blob([JSON.stringify(salida)], { type: "application/json" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = "PMO_datos_V" + APP_VERSION + "_" + hoyISO() + ".json";
+  a.download = manual ? "PMO_respaldo_" + _stampRespaldo() + ".json" : "PMO_datos_V" + APP_VERSION + "_" + hoyISO() + ".json";
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  return salida;
+}
+async function descargarRespaldoCompleto() {
+  if (!esAdministrador() && !puedeGestionarCompras()) { toast("Tu rol no puede descargar el respaldo completo.", "danger"); return; }
+  toast("Preparando respaldo completo…", "ok");
+  const salida = await generarRespaldo(false);
   const om = Object.keys(salida.omitidos);
   toast(om.length ? "Respaldo descargado; no se pudo leer: " + om.join(", ") : "Respaldo completo descargado.", om.length ? "danger" : "ok");
+}
+/* Fase 1.1 · «Respaldar ahora» — solo Jefe de Proyecto (y Administrador) */
+function puedeRespaldarAhora() { return esAdministrador() || DB.role === "Jefe de Proyecto"; }
+async function respaldarAhora() {
+  if (!puedeRespaldarAhora()) { toast("Solo el Jefe de Proyecto puede respaldar ahora.", "danger"); return; }
+  toast("Preparando respaldo…", "ok");
+  const salida = await generarRespaldo(true);
+  const om = Object.keys(salida.omitidos);
+  const info = { fecha: salida.generado, por: DB.usuario||"", recuento: salida.recuento };
+  try { localStorage.setItem('pmoUltimoRespaldoManual', JSON.stringify(info)); } catch(e){}
+  try { await database.ref('meta/ultimoRespaldoManual').set(info); } catch(e){}
+  auditar("Respaldo manual", "respaldo", "Proyectos " + salida.recuento.proyectos + ", Punch " + salida.recuento.punchList);
+  toast(om.length ? "Respaldo descargado; no se pudo leer: " + om.join(", ") : "Respaldo descargado: " + salida.recuento.proyectos + " proyectos.", om.length ? "danger" : "ok");
+  const el = document.getElementById("ultimoRespaldoManual"); if (el) el.innerHTML = htmlUltimoRespaldoManual(info);
+}
+function htmlUltimoRespaldoManual(info) {
+  if (!info) { try { info = JSON.parse(localStorage.getItem('pmoUltimoRespaldoManual')||"null"); } catch(e){} }
+  if (!info) return "Aún no se ha hecho un respaldo manual.";
+  const d = new Date(info.fecha), dias = Math.floor((Date.now()-d)/86400000);
+  return "Último respaldo manual: <b>" + d.toLocaleDateString('es-CL',{day:'2-digit',month:'long',year:'numeric'}) + " " + d.toLocaleTimeString('es-CL',{hour:'2-digit',minute:'2-digit'}) + "</b> por " + escaparHtml(info.por||"—") + (dias>=7 ? ' <span style="color:var(--danger,#c0392b)">· hace '+dias+' días</span>' : "");
+}
+/* Fase 1.5 · ensayo de restauración en el entorno de prueba */
+function ensayarRestauracion(input) {
+  if (!ENV_PRUEBA) { toast("Esto solo funciona abriendo el PMO con ?env=prueba.", "danger"); return; }
+  const f = input.files && input.files[0]; if (!f) return;
+  const r = new FileReader();
+  r.onload = async function() {
+    try {
+      const j = JSON.parse(r.result); const nodos = j.nodos || {};
+      if (!nodos.state) throw new Error("El archivo no trae el nodo 'state'.");
+      for (const n of Object.keys(nodos)) { if (nodos[n] != null && n !== "usuariosAutorizados" && n !== "roles") await database.ref(n).set(nodos[n]); }
+      const esperado = j.recuento || _contarRespaldo(nodos);
+      const snap = await database.ref('state').once('value');
+      const real = _contarRespaldo({ state: snap.val() });
+      const igual = esperado.proyectos === real.proyectos && esperado.punchList === real.punchList && esperado.fotos === real.fotos;
+      alert("Comparación del respaldo vs. base de prueba\n\nProyectos: " + esperado.proyectos + " → " + real.proyectos + "\nPunch List: " + esperado.punchList + " → " + real.punchList + "\nFotos: " + esperado.fotos + " → " + real.fotos + "\n\n" + (igual ? "✔ COINCIDEN" : "✘ NO COINCIDEN — revisar"));
+      location.reload();
+    } catch(e) { toast("No se pudo restaurar en prueba: " + e.message, "danger"); }
+  };
+  r.readAsText(f);
 }
 
 function renderRespaldos() {
@@ -10136,9 +10397,13 @@ function renderRespaldos() {
       <h1>Respaldos</h1>
       <div class="page-desc">Copia automática de toda la información cada 7 días — se conservan los últimos ${RESPALDO_MAX_GUARDADOS} (aprox. 1 mes rodante). No requiere que nadie haga nada — se crea sola.</div>
     </div>
-    <div class="flex-gap"><button class="btn btn-primary" onclick="descargarRespaldoCompleto()">⬇ Descargar respaldo completo (.json)</button>
+    <div class="flex-gap">${puedeRespaldarAhora() ? '<button class="btn btn-primary" onclick="respaldarAhora()">💾 Respaldar ahora</button>' : ''}
+    <button class="btn" onclick="descargarRespaldoCompleto()">⬇ Descargar respaldo completo (.json)</button>
+    ${ENV_PRUEBA ? '<label class="btn">🧪 Ensayar restauración<input type="file" accept=".json" style="display:none" onchange="ensayarRestauracion(this)"></label>' : ''}
     <button class="btn" onclick="descargarICSRespaldos()">📅 Agregar fechas a mi calendario</button></div>
   </div>
+  <div class="hint" id="ultimoRespaldoManual" style="margin-bottom:10px;">${htmlUltimoRespaldoManual()}</div>
+  ${htmlPanelCostos()}
   ${htmlTamanoDatos()}
   ${htmlPanelV2()}
   <div id="respaldosLista"><div class="hint">Cargando…</div></div>
@@ -16637,6 +16902,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     DB.usuario = autorizado.nombre;
     DB.role = autorizado.rol;
+    sincronizarRolUid(user, autorizado);
     if (!sesionYaIniciada) {
       sesionYaIniciada = true;
       // Un Técnico de Terreno entra directo a su panel de trabajo en vez
