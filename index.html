@@ -539,7 +539,7 @@ table { min-width: 560px; }
    para verificar a simple vista, mirando la esquina superior de la
    app, que el navegador está usando el archivo recién subido y no uno
    viejo guardado en caché. Se muestra en la barra superior. */
-const APP_VERSION = "3.47.0";
+const APP_VERSION = "3.47.1";
 const firebaseConfig = {
   apiKey: "AIzaSyCwK85DFAWcrJWqp4SDU0Z73AQC9NGfWMQ",
   authDomain: "alutipo-pmo.firebaseapp.com",
@@ -1320,7 +1320,15 @@ function extraerCostosProyecto(p) {
     const r = { items: _extraerItems(c.items) }; if (c.descuentoGlobalPct !== undefined) r.descuentoGlobalPct = c.descuentoGlobalPct; o.cotizaciones[_ck(c.id, i)] = r; });
   o.comprasDirectas = {}; (p.comprasDirectas || []).forEach((c, i) => { if (!c) return;
     const r = { items: _extraerItems(c.items) }; ["montoEstimado","montoReal"].forEach(k => { if (c[k] !== undefined) r[k] = c[k]; }); o.comprasDirectas[_ck(c.id, i)] = r; });
-  return JSON.parse(JSON.stringify(o));
+  return _sinVacios(JSON.parse(JSON.stringify(o))) || {};
+}
+/* Firebase no guarda objetos vacíos: se quitan para que lo guardado y lo extraído sean iguales */
+function _sinVacios(x) {
+  if (x && typeof x === "object") {
+    Object.keys(x).forEach(k => { const v = _sinVacios(x[k]); if (v === undefined) delete x[k]; else x[k] = v; });
+    return Object.keys(x).length ? x : undefined;
+  }
+  return x;
 }
 function quitarCostosProyecto(p) {
   const q = JSON.parse(JSON.stringify(p));
